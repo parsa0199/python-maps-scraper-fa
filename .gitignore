@@ -150,9 +150,8 @@ playwright/.cache/
 playwright-browsers/
 
 # Project specific
-# CSV output files
-*.csv
-!requirements.txt  # Keep requirements.txt if it's a CSV (unlikely, but just in case)
+# Media folder (CSV outputs and images)
+media/
 
 # Logs
 *.log

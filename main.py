@@ -14,6 +14,9 @@ import argparse
 import platform
 import time
 import os
+import urllib.request
+from urllib.parse import urlparse
+from pathlib import Path
 
 # Constants
 class XPATHS:
@@ -40,6 +43,9 @@ class XPATHS:
     # Opening hours
     OPENS_AT_PRIMARY = '//button[contains(@data-item-id, "oh")]//div[contains(@class, "fontBodyMedium")]'
     OPENS_AT_SECONDARY = '//div[@class="MkV9"]//span[@class="ZDu9vd"]//span[2]'
+    
+    # Images
+    PLACE_IMAGE = '//div[@class="n7hgke"]//img[@class="Ylu0Re"] | //button[contains(@data-value, "Photos")]//img | //img[contains(@src, "googleusercontent.com")] | //img[contains(@src, "streetview")] | //div[@class="DaSXdd"]//img'
 
 # Configuration constants
 class Config:
@@ -55,6 +61,8 @@ class Config:
     SCROLL_AMOUNT = 10000
     RETRY_ATTEMPTS = 3
     RETRY_DELAY = 0.5
+    IMAGES_DIR = "media/images"  # Directory to save images
+    OUTPUTS_DIR = "media/outputs"  # Directory to save CSV outputs
     
     @staticmethod
     def get_google_maps_url() -> str:
@@ -91,6 +99,8 @@ class Place:
     place_type: str = ""
     opens_at: str = ""
     introduction: str = ""
+    image_url: Optional[str] = None
+    image_path: str = ""
 
 def setup_logging():
     """Configure logging for the application."""
@@ -180,6 +190,266 @@ def clean_phone_number(phone: str) -> str:
         return ""
     
     return phone.replace(" ", "").strip()
+
+def sanitize_filename(name: str, max_length: int = 100) -> str:
+    """
+    Sanitize a string to be used as a filename by removing invalid characters.
+    
+    Args:
+        name: String to sanitize
+        max_length: Maximum length of the filename
+        
+    Returns:
+        Sanitized filename string
+    """
+    if not name:
+        return "unnamed"
+    
+    # Remove invalid filename characters
+    invalid_chars = '<>:"/\\|?*'
+    for char in invalid_chars:
+        name = name.replace(char, '_')
+    
+    # Replace multiple spaces/underscores with single underscore
+    name = re.sub(r'[\s_]+', '_', name)
+    
+    # Remove leading/trailing dots and spaces
+    name = name.strip('. ')
+    
+    # Truncate to max length
+    if len(name) > max_length:
+        name = name[:max_length]
+    
+    # Ensure it's not empty
+    if not name:
+        name = "unnamed"
+    
+    return name
+
+def download_place_image(place: Place, images_dir: str = None, counter: int = None) -> None:
+    """
+    Download image for a place if it has an image URL.
+    
+    Args:
+        place: Place object with name and image_url
+        images_dir: Directory to save images (default: Config.IMAGES_DIR)
+        counter: Optional counter to append to filename to handle duplicates
+    """
+    if not place.image_url:
+        return
+    
+    if not place.name:
+        logging.warning("Cannot download image: place has no name")
+        return
+    
+    if images_dir is None:
+        images_dir = Config.IMAGES_DIR
+    
+    # Create images directory if it doesn't exist
+    os.makedirs(images_dir, exist_ok=True)
+    
+    # Sanitize place name for filename
+    sanitized_name = sanitize_filename(place.name)
+    
+    # Add counter if provided (for duplicate names)
+    if counter is not None:
+        sanitized_name = f"{sanitized_name}_{counter}"
+    
+    image_path = os.path.join(images_dir, sanitized_name)
+    
+    # Handle duplicate filenames
+    base_path = image_path
+    file_counter = 1
+    while True:
+        # Check if file with any extension already exists
+        exists = False
+        for ext in ['.jpg', '.jpeg', '.png', '.webp', '.gif']:
+            if os.path.exists(f"{image_path}{ext}"):
+                exists = True
+                break
+        
+        if not exists:
+            break
+        
+        # File exists, add counter
+        image_path = f"{base_path}_{file_counter}"
+        file_counter += 1
+    
+    # Download the image
+    success = download_image(place.image_url, image_path)
+    if success:
+        # Find the actual saved file path (with extension)
+        saved_path = None
+        for ext in ['.jpg', '.jpeg', '.png', '.webp', '.gif']:
+            candidate = f"{image_path}{ext}"
+            if os.path.exists(candidate):
+                saved_path = candidate
+                break
+        
+        if saved_path:
+            place.image_path = saved_path
+            logging.info(f"Downloaded image for {place.name}: {saved_path}")
+        else:
+            logging.warning(f"Image downloaded but file not found: {image_path}")
+    else:
+        logging.warning(f"Failed to download image for {place.name}")
+
+def extract_image_url(page: Page) -> Optional[str]:
+    """
+    Extract the main image URL from a Google Maps place page.
+    
+    Args:
+        page: Playwright page object
+        
+    Returns:
+        Image URL or None if not found
+    """
+    try:
+        # Wait a bit for images to load
+        time.sleep(0.5)
+        
+        # Try multiple selectors for images (in order of preference)
+        selectors = [
+            # Hero/header images
+            '//div[@class="n7hgke"]//img[@class="Ylu0Re"]',
+            '//button[contains(@data-value, "Photos")]//img',
+            '//div[@class="DaSXdd"]//img',
+            '//div[contains(@class, "section-hero-header-image")]//img',
+            '//button[contains(@jsaction, "photos")]//img',
+            # Images in photo buttons
+            '//button[contains(@aria-label, "Photo")]//img',
+            '//button[contains(@jsaction, "photo")]//img',
+        ]
+        
+        for selector in selectors:
+            try:
+                locator = page.locator(selector)
+                if locator.count() > 0:
+                    # Try to get src attribute
+                    img_element = locator.first
+                    src = img_element.get_attribute('src')
+                    if src:
+                        # Skip data URLs and ensure it's a valid HTTP URL
+                        if src.startswith('http') and not src.startswith('data:'):
+                            # Prefer googleusercontent.com images
+                            if 'googleusercontent.com' in src:
+                                return src
+                    
+                    # Try to get from style attribute (background-image)
+                    style = img_element.get_attribute('style')
+                    if style:
+                        # Extract URL from background-image: url(...)
+                        match = re.search(r'url\(["\']?([^"\']+)["\']?\)', style)
+                        if match:
+                            url = match.group(1)
+                            if url.startswith('http') and 'googleusercontent.com' in url:
+                                return url
+            except Exception:
+                continue
+        
+        # Fallback: Try to find any image with googleusercontent.com in src
+        try:
+            all_images = page.locator('//img[contains(@src, "googleusercontent.com")]')
+            if all_images.count() > 0:
+                # Try first few images to find a good one
+                for i in range(min(3, all_images.count())):
+                    try:
+                        img = all_images.nth(i)
+                        src = img.get_attribute('src')
+                        if src and src.startswith('http') and not src.startswith('data:'):
+                            # Skip very small images (likely icons)
+                            # Check if it's likely a main image (has dimensions in URL or larger size indicator)
+                            if 'w' in src.lower() or 'h' in src.lower() or 's' not in src.lower()[-10:]:
+                                return src
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+            
+        # Last resort: any non-data URL image
+        try:
+            all_imgs = page.locator('//img[@src]')
+            for i in range(min(5, all_imgs.count())):
+                try:
+                    img = all_imgs.nth(i)
+                    src = img.get_attribute('src')
+                    if src and src.startswith('http') and not src.startswith('data:'):
+                        # Skip common icon/logo URLs
+                        if 'logo' not in src.lower() and 'icon' not in src.lower():
+                            return src
+                except Exception:
+                    continue
+        except Exception:
+            pass
+                
+    except Exception as e:
+        logging.debug(f"Failed to extract image URL: {e}")
+    
+    return None
+
+def download_image(image_url: str, save_path: str) -> bool:
+    """
+    Download an image from a URL and save it to a file.
+    
+    Args:
+        image_url: URL of the image to download
+        save_path: Full path where to save the image
+        
+    Returns:
+        True if download successful, False otherwise
+    """
+    try:
+        # Create request with headers to mimic a browser
+        request = urllib.request.Request(
+            image_url,
+            headers={
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+            }
+        )
+        
+        # Download the image
+        with urllib.request.urlopen(request, timeout=10) as response:
+            # Determine file extension from URL or Content-Type
+            content_type = response.headers.get('Content-Type', '')
+            ext = '.jpg'  # default
+            
+            if 'jpeg' in content_type or 'jpg' in content_type:
+                ext = '.jpg'
+            elif 'png' in content_type:
+                ext = '.png'
+            elif 'webp' in content_type:
+                ext = '.webp'
+            elif 'gif' in content_type:
+                ext = '.gif'
+            else:
+                # Try to get extension from URL
+                parsed = urlparse(image_url)
+                path_ext = Path(parsed.path).suffix
+                if path_ext:
+                    ext = path_ext
+                    # Clean up extension
+                    ext = ext.split('?')[0].split('&')[0]
+                    if not ext or len(ext) > 5:
+                        ext = '.jpg'
+            
+            # Ensure save_path has correct extension
+            save_path_with_ext = save_path
+            if not save_path.endswith(ext):
+                save_path_with_ext = f"{save_path}{ext}"
+            
+            # Create directory if it doesn't exist
+            os.makedirs(os.path.dirname(save_path_with_ext) if os.path.dirname(save_path_with_ext) else '.', exist_ok=True)
+            
+            # Save the image
+            with open(save_path_with_ext, 'wb') as f:
+                f.write(response.read())
+            
+            logging.debug(f"Downloaded image to {save_path_with_ext}")
+            return True
+            
+    except Exception as e:
+        logging.warning(f"Failed to download image from {image_url}: {e}")
+        return False
 
 def parse_integer(text: str, default: Optional[int] = None) -> Optional[int]:
     """
@@ -331,6 +601,9 @@ def extract_place(page: Page) -> Place:
     
     # Opening hours
     place.opens_at = extract_opens_at(page)
+    
+    # Extract image URL (will be downloaded later)
+    place.image_url = extract_image_url(page)
     
     return place
 
@@ -562,6 +835,13 @@ def scrape_places(search_for: str, total: Optional[int] = None) -> List[Place]:
                     place = extract_place_with_retry(page, idx)
                     
                     if place:
+                        # Download image if available
+                        if place.image_url:
+                            try:
+                                download_place_image(place)
+                            except Exception as e:
+                                logging.warning(f"Failed to download image for {place.name}: {e}")
+                        
                         places.append(place)
                         if unlimited_mode:
                             logging.info(f"Progress: {len(places)} places extracted so far...")
@@ -618,18 +898,27 @@ def remove_constant_columns(df: pd.DataFrame) -> pd.DataFrame:
     
     return df
 
-def save_places_to_csv(places: List[Place], output_path: str = "result.csv", append: bool = False) -> None:
+def save_places_to_csv(places: List[Place], output_path: str = None, append: bool = False) -> None:
     """
     Save places to CSV file with optional append mode.
     
     Args:
         places: List of Place objects to save
-        output_path: Path to output CSV file
+        output_path: Path to output CSV file (default: media/outputs/result.csv)
         append: Whether to append to existing file
     """
     if not places:
         logging.warning("No places to save. List is empty.")
         return
+    
+    # Use default path if not provided
+    if output_path is None:
+        output_path = os.path.join(Config.OUTPUTS_DIR, "result.csv")
+    
+    # Create output directory if it doesn't exist
+    output_dir = os.path.dirname(output_path) if os.path.dirname(output_path) else Config.OUTPUTS_DIR
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
     
     # Convert to DataFrame
     df = pd.DataFrame([asdict(place) for place in places])
@@ -687,8 +976,8 @@ def main():
     parser.add_argument(
         "-o", "--output",
         type=str,
-        default="result.csv",
-        help="Output CSV file path (default: 'result.csv')"
+        default=None,
+        help=f"Output CSV file path (default: '{os.path.join(Config.OUTPUTS_DIR, 'result.csv')}')"
     )
     parser.add_argument(
         "--append",
