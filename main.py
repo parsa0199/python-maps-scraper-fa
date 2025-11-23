@@ -166,6 +166,21 @@ def clean_string(text: str, replacements: Dict[str, str] = None) -> str:
     
     return cleaned.strip()
 
+def clean_phone_number(phone: str) -> str:
+    """
+    Clean phone number by removing all spaces.
+    
+    Args:
+        phone: Phone number string
+        
+    Returns:
+        Phone number without spaces
+    """
+    if not phone:
+        return ""
+    
+    return phone.replace(" ", "").strip()
+
 def parse_integer(text: str, default: Optional[int] = None) -> Optional[int]:
     """
     Parse integer from text, removing common formatting characters.
@@ -293,7 +308,8 @@ def extract_place(page: Page) -> Place:
     place.name = extract_text(page, XPATHS.NAME)
     place.address = extract_text(page, XPATHS.ADDRESS)
     place.website = extract_text(page, XPATHS.WEBSITE)
-    place.phone_number = extract_text(page, XPATHS.PHONE_NUMBER)
+    phone_raw = extract_text(page, XPATHS.PHONE_NUMBER)
+    place.phone_number = clean_phone_number(phone_raw)
     place.place_type = extract_text(page, XPATHS.PLACE_TYPE)
     
     # Introduction with fallback

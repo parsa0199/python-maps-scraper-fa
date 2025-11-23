@@ -95,3 +95,4 @@ The scraper is configured for Farsi language by default. To change the language,
 ## License
 
 MIT
+
